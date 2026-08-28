@@ -32,7 +32,7 @@ from PIL import Image
 import cv2
 import imageio_ffmpeg
 
-from inference import denoise_array, denoise_batch, pad_to_multiple, get_model
+from inference import denoise_array, get_model
 
 app = FastAPI(title="RestorePlay Denoising API")
 
@@ -52,7 +52,6 @@ JOBS = {}
 
 MAX_VIDEO_SECONDS = 12
 MAX_VIDEO_MB = 25
-VIDEO_FRAME_BATCH = 8  # batched inference for speed
 
 
 @app.get("/health")
@@ -131,34 +130,25 @@ def _process_video_job(job_id: str, input_path: str):
 
         JOBS[job_id]["message"] = f"Processing {len(frames)} frames..."
 
-        # pad every frame to a common multiple-of-8 size, remember original size
-        padded_frames = []
-        orig_hw = None
-        for f in frames:
-            p, hw = pad_to_multiple(f.astype(np.float32) / 255.0, 8)
-            orig_hw = hw
-            padded_frames.append((p * 255).astype(np.uint8))
-        padded_frames = np.stack(padded_frames)
-
-        # batched inference, chunked so memory doesn't blow up on long clips
+        # Each frame is denoised with the SAME tiled inference used for photos -
+        # this matters because video frames are full-resolution too, and would
+        # hit the identical scale-mismatch problem if fed whole to the model.
         denoised_frames = []
-        total = len(padded_frames)
-        for start in range(0, total, VIDEO_FRAME_BATCH):
-            chunk = padded_frames[start:start + VIDEO_FRAME_BATCH]
-            out_chunk = denoise_batch(chunk)
-            oh, ow = orig_hw
-            out_chunk = out_chunk[:, :oh, :ow]
-            denoised_frames.extend(out_chunk)
-            pct = int(100 * min(start + VIDEO_FRAME_BATCH, total) / total)
-            JOBS[job_id]["progress"] = pct
-            JOBS[job_id]["message"] = f"Denoised {min(start + VIDEO_FRAME_BATCH, total)}/{total} frames"
+        total = len(frames)
+        for i, frame in enumerate(frames):
+            denoised_frames.append(denoise_array(frame))
+            if (i + 1) % 5 == 0 or (i + 1) == total:
+                pct = int(100 * (i + 1) / total)
+                JOBS[job_id]["progress"] = pct
+                JOBS[job_id]["message"] = f"Denoised {i + 1}/{total} frames"
 
+        orig_hw = (frames[0].shape[0], frames[0].shape[1])
         JOBS[job_id]["message"] = "Encoding output video..."
 
         out_path = input_path + "_denoised.mp4"
         writer = imageio_ffmpeg.write_frames(
             out_path, size=(orig_hw[1], orig_hw[0]), fps=fps, codec="libx264",
-            pix_fmt_in="rgb24", pix_fmt_out="yuv420p",
+            pix_fmt_in="rgb24", pix_fmt_out="yuv420p", macro_block_size=1,
         )
         writer.send(None)
         for f in denoised_frames:
